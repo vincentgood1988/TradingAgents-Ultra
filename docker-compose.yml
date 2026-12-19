@@ -1,0 +1,35 @@
+# 单体一键部署：API 与定时任务调度器同容器运行，无需 Redis。
+#
+# 用法：
+#   export TA_APP_SECRET_KEY=$(openssl rand -base64 32)
+#   docker compose up -d
+#
+# TA_APP_SECRET_KEY 也可以写入当前目录的 .env 文件（compose 会自动读取）。
+# 分开部署（API/调度器/Redis 各自一个容器）请使用 docker-compose.split.yml。
+
+services:
+  app:
+    image: ghcr.io/TauricResearch/TradingAgents:latest
+    # 从源码构建镜像时：注释掉上面的 image，改用下行
+    # build: .
+    container_name: tradingagents
+    restart: always
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      # 本文件只起应用，不定义数据库：下面的 `mysql` 是网络内可达的外部主机名
+      # （生产是独立容器，与 ta-app 同挂 1panel-network），不是这里声明的服务，
+      # 所以本文件没有 mysql 服务、也没有 depends_on。
+      # 这条串里的 `:-` 兜底只管主机/端口/库名（mysql / 3306 / trading_ai）；
+      # 账号与口令在 compose 侧故意不给兜底：缺变量就是空串，连库被 MySQL 拒绝、启动即报错。
+      # 代码侧另有缺省（api/db_url.py）：MYSQL_USER=ta_app、MYSQL_PASSWORD=空串，空口令照样连不上；
+      # 完整口径见 guide/configuration.md。
+      DATABASE_URL: ${DATABASE_URL:-mysql+pymysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST:-mysql}:${MYSQL_PORT:-3306}/${MYSQL_DATABASE:-trading_ai}?charset=utf8mb4}
+      TA_APP_SECRET_KEY: ${TA_APP_SECRET_KEY:?请先设置 TA_APP_SECRET_KEY，如 export TA_APP_SECRET_KEY=$(openssl rand -base64 32)}
+      # 常用可选变量（取消注释并填值；完整清单见 guide/configuration.md）：
+      # TA_API_KEY: "你的 LLM API Key"
+      # TA_BASE_URL: "https://api.openai.com/v1"
+      # TA_LLM_PROVIDER: "openai"
+      # MAIL_HOST: "smtp.gmail.com"

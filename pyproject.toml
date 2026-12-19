@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tradingagents"
+version = "0.4.0"
+description = "TradingAgents: Multi-Agents LLM Financial Trading Framework"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "langchain-core>=0.3.81",
+    "langchain-anthropic>=0.3.15",
+    "langchain-experimental>=0.3.4",
+    "langchain-google-genai>=2.1.5",
+    "langchain-openai>=0.3.23",
+    "langgraph>=0.4.8",
+    "pandas>=2.3.0",
+    "rank-bm25>=0.2.2",
+    "requests>=2.32.4",
+    "setuptools>=80.9.0",
+    "stockstats>=0.6.5",
+    "typing-extensions>=4.14.0",
+    "yfinance>=0.2.63",
+    "akshare>=1.19,<1.20",
+    "baostock>=0.9.1",
+    "fastapi>=0.116.1",
+    "python-multipart>=0.0.18",
+    "uvicorn>=0.35.0",
+    "sqlalchemy>=2.0.48",
+    "PyJWT>=2.11.0",
+    "cryptography>=45.0.3",
+    "json-repair>=0.44.0",
+    "markdown>=3.7",
+    "redis[hiredis]>=5.0.0",
+]
+
+[project.scripts]
+tradingagents = "cli.main:app"
+tradingagents-api = "api.main:run"
+tradingagents-scheduler = "scheduler.main:sync_main"
+
+[tool.setuptools.packages.find]
+include = ["tradingagents*", "cli*", "api*", "scheduler*"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "allow_network: 允许这条用例访问非本机回环网络（默认被 conftest 的出网拦截挡下，必须显式标注）",
+]

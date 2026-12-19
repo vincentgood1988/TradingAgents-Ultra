@@ -1,0 +1,45 @@
+import os
+
+DEFAULT_CONFIG = {
+    "project_dir": os.path.abspath(os.path.join(os.path.dirname(__file__), ".")),
+    "results_dir": os.getenv("TA_RESULTS_DIR", "./results"),
+    "data_cache_dir": os.path.join(
+        os.path.abspath(os.path.join(os.path.dirname(__file__), ".")),
+        "dataflows/data_cache",
+    ),
+    # LLM settings
+    "llm_provider": os.getenv("TA_LLM_PROVIDER", "openai"),
+    "deep_think_llm": os.getenv("TA_LLM_DEEP", ""),
+    "quick_think_llm": os.getenv("TA_LLM_QUICK", ""),
+    "backend_url": os.getenv("TA_BASE_URL", "https://api.openai.com/v1"),
+    "api_key": os.getenv("TA_API_KEY", ""),
+    
+    # Provider-specific thinking configuration
+    "google_thinking_level": None,      # "high", "minimal", etc.
+    "openai_reasoning_effort": None,    # "medium", "high", "low"
+    
+    # Debate and discussion settings
+    "max_debate_rounds": int(os.getenv("TA_MAX_DEBATE") or "2"),
+    "max_risk_discuss_rounds": int(os.getenv("TA_MAX_RISK") or "1"),
+    "max_recur_limit": 100,
+    
+    # Prompt language control: zh, en, or auto
+    "prompt_language": os.getenv("TA_LANGUAGE", "zh"),
+    "prompt_language_by_provider": {},
+    
+    # Provider routing trace logs
+    "provider_trace": os.getenv("TA_TRACE", "1").lower() in ("1", "true", "yes", "on"),
+    
+    # Data vendor configuration
+    "data_vendors": {
+        "core_stock_apis": "tdx,cn_baostock,cn_akshare,tushare,yfinance",
+        "technical_indicators": "tdx,cn_baostock,cn_akshare,tushare,yfinance",
+        "fundamental_data": "cn_akshare,cn_baostock,tushare,yfinance",
+        "news_data": "cn_akshare,cn_baostock,yfinance",
+        "realtime_data": "tdx,cn_akshare",
+        "stock_screening": "wencai,cn_akshare",
+        "dragon_tiger": "lhb_akshare,lhb_tushare",
+        "cn_market_data": "cn_akshare",
+    },
+    "tool_vendors": {},
+}

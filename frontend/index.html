@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+
+<head>
+  <meta charset="UTF-8" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>天枢·智投</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet">
+  <script>
+    // 初始化主题
+    (function () {
+      const saved = localStorage.getItem('ta-theme') || 'system'
+      const systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+      const shouldBeDark = saved === 'system' ? systemDark : saved === 'dark'
+      // 两套主题载体必须同时设置：Tailwind 依据 class="dark"，CSS 变量依据 data-theme。
+      // 首屏（React 水合前）就要一致，否则会先渲染成一半深一半浅再跳变。
+      if (!shouldBeDark) {
+        document.documentElement.classList.remove('dark')
+      }
+      document.documentElement.setAttribute('data-theme', shouldBeDark ? 'dark' : 'light')
+    })()
+  </script>
+</head>
+
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+
+</html>

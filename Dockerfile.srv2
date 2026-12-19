@@ -1,0 +1,35 @@
+# 部署镜像：Docker Hub 基础镜像（服务器已配镜像源）+ 阿里云 PyPI
+# requirements.txt 缺 python-multipart / redis，此处显式补装
+#
+# 基础镜像必须与 requirements.txt 的解析下限对齐：akshare>=1.19 要求
+# Requires-Python >=3.11，用 python:3.10-slim 会在 pip 阶段直接无解。
+FROM python:3.11-slim
+
+# 构建时注入实际提交号，部署后容器内可回读，杜绝「重建了容器但镜像还是旧的」假绿
+ARG DEPLOY_COMMIT=none
+ENV DEPLOY_COMMIT=${DEPLOY_COMMIT}
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
+        --trusted-host mirrors.aliyun.com -r requirements.txt \
+    && pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
+        --trusted-host mirrors.aliyun.com python-multipart redis
+
+COPY api/ ./api/
+COPY fusion/ ./fusion/
+COPY tradingagents/ ./tradingagents/
+COPY scheduler/ ./scheduler/
+COPY admin/ ./admin/
+COPY sql/ ./sql/
+COPY scripts/ ./scripts/
+COPY frontend/dist ./frontend/dist
+
+EXPOSE 8000
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONPATH=/app
+ENV APP_VERSION=local
+
+CMD ["sh", "-c", "uvicorn api.main:app --host 0.0.0.0 --port 8000 & exec python -m scheduler.main"]
