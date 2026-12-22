@@ -50,6 +50,29 @@ def list_picker_strategies(
     return {"strategies": strategies, "total": len(strategies)}
 
 
+def _user_model_overrides(current_user: Any) -> Dict[str, Any]:
+    """本账号在设置里保存的模型接入（含解密后的自带 Key）；没登录 / 没配 / 读不到都返回空字典。
+
+    取值口径复用 ``api.main._user_config_overrides``（与「发起分析」同源，Key 由它解密），
+    只在键名上把 ``backend_url`` 归一成解析层认的 ``base_url``。读不到就返回空，由解析层
+    回落到系统兜底 Key，不在这里抛错打断选股。
+    """
+    user_id = getattr(current_user, "id", None)
+    if not user_id:
+        return {}
+    from api.main import _user_config_overrides  # 局部导入避免与 api.main 的装配顺序打架
+
+    try:
+        overrides = dict(_user_config_overrides(str(user_id)))
+    except Exception as exc:  # noqa: BLE001 - 读用户配置失败不拦选股，交由系统兜底 Key
+        logger.warning("读取用户模型配置失败，本次走系统兜底模型：%s", type(exc).__name__)
+        return {}
+    base_url = overrides.pop("backend_url", None)
+    if base_url:
+        overrides["base_url"] = base_url
+    return overrides
+
+
 async def _refund_picker_quota(current_user: Any, counted_at: Optional[datetime] = None) -> None:
     """把这次扣掉的选股额度还回去；退款自身出错只留痕，不许盖掉调用方的原始错误。
 
@@ -84,12 +107,16 @@ async def run_picker(
     counted_at = await asyncio.to_thread(
         quota_store.ensure_quota, current_user, quota_store.KIND_PICKER
     )
+    # 本账号自带模型接入（含解密后的 Key）：读库放线程跑，避免同步打库堵住事件循环。
+    # 没配 / 读不到返回空，解析层会回落到系统兜底 Key。
+    model_overrides = await asyncio.to_thread(_user_model_overrides, current_user)
     try:
         return await service.run(
             strategy_id=request.strategy_id,
             text=request.text,
             top_n=request.top_n,
             params=request.params,
+            model_overrides=model_overrides,
         )
     except StrategyExecutionError as exc:
         # 策略执行期抛的未预期异常是我们自己的错：这一次照常算数，不退额度，

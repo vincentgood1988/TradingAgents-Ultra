@@ -66,6 +66,8 @@ def _stub_model(monkeypatch, content=None, error=None):
         "api_key_source": "admin_config",
     }
     monkeypatch.setattr(llm_parse.registry, "model_access", lambda: dict(settings))
+    # 用户自带 Key 走的「系统非密层」也一并挡掉，避免用户层用例去读真实库。
+    monkeypatch.setattr(llm_parse.registry, "model_config_values", lambda: dict(settings))
     monkeypatch.setattr(llm_parse, "create_llm_client", fake_create)
     return seen, llm
 
@@ -234,3 +236,140 @@ def test_endpoint_returns_400_with_the_model_failure_reason(monkeypatch):
     detail = response.json()["detail"]
     assert "模型调用失败" in detail
     assert "连接被拒绝" in detail
+
+
+# ── 用户自带 Key：优先使用、未配回落、401 自动回落 ────────────
+
+
+def test_user_own_key_is_used_without_touching_the_system_key(monkeypatch):
+    """配了用户自带 Key 时按用户 Key 与用户模型走，一次都不碰系统兜底 Key。"""
+    seen, _ = _stub_model(
+        monkeypatch,
+        content='[{"field":"pe","op":"lt","value":30,"unit":null}]',
+    )
+
+    def forbidden_system_key():
+        raise AssertionError("有用户自带 Key 时不许去读系统兜底 Key")
+
+    monkeypatch.setattr(llm_parse.registry, "model_access", forbidden_system_key)
+
+    parsed = llm_parse.parse(
+        "市盈率低于30",
+        model_overrides={
+            "llm_provider": "openai",
+            "base_url": "https://user.example/v1",
+            "quick_think_llm": "user-quick",
+            "api_key": "sk-user",
+        },
+    )
+
+    assert [item.field for item in parsed.conditions] == ["pe"]
+    assert seen["kwargs"]["api_key"] == "sk-user"
+    assert seen["kwargs"]["model"] == "user-quick"
+    assert seen["kwargs"]["base_url"] == "https://user.example/v1"
+
+
+def test_user_key_auth_failure_falls_back_to_the_system_key(monkeypatch):
+    """用户 Key 被拒（401）时改用系统兜底 Key 重试一次；客户端先收用户 Key 再收系统 Key。"""
+    keys = []
+
+    class _AuthError(Exception):
+        status_code = 401
+
+    class _RetryLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                raise _AuthError(
+                    "Error code: 401 - Authentication Fails, Your api key: ****f3b9 is invalid"
+                )
+            return _Response('[{"field":"pe","op":"lt","value":30,"unit":null}]')
+
+    llm = _RetryLLM()
+
+    def fake_create(**kwargs):
+        keys.append(kwargs["api_key"])
+        return _Client(llm)
+
+    system = {
+        "preset": "openai",
+        "llm_provider": "openai",
+        "base_url": "https://sys.example/v1",
+        "base_url_problem": None,
+        "quick_think_llm": "sys-quick",
+        "deep_think_llm": "sys-deep",
+        "api_key": "sk-system",
+        "api_key_source": "admin_config",
+    }
+    monkeypatch.setattr(llm_parse, "create_llm_client", fake_create)
+    monkeypatch.setattr(
+        llm_parse.registry, "model_config_values", lambda: dict(system, api_key=None)
+    )
+    monkeypatch.setattr(llm_parse.registry, "model_access", lambda: dict(system))
+
+    parsed = llm_parse.parse("市盈率低于30", model_overrides={"api_key": "sk-user-dead"})
+
+    assert [item.field for item in parsed.conditions] == ["pe"]
+    assert keys == ["sk-user-dead", "sk-system"]
+
+
+def test_user_key_auth_failure_without_a_system_key_reports_config_unavailable(monkeypatch):
+    """用户 Key 被拒、系统兜底 Key 又没配：回落无门时如实报配置不可用，不伪装成功。"""
+
+    class _AuthError(Exception):
+        status_code = 401
+
+    def fake_create(**kwargs):
+        return _Client(_LLM(error=_AuthError("Error code: 401 - Authentication Fails")))
+
+    def missing_system_key():
+        raise llm_parse.registry.ModelKeyMissing("未配置模型 Key")
+
+    monkeypatch.setattr(llm_parse, "create_llm_client", fake_create)
+    monkeypatch.setattr(llm_parse.registry, "model_config_values", lambda: {
+        "preset": "openai",
+        "llm_provider": "openai",
+        "base_url": "",
+        "base_url_problem": None,
+        "quick_think_llm": "user-quick",
+        "deep_think_llm": "user-quick",
+    })
+    monkeypatch.setattr(llm_parse.registry, "model_access", missing_system_key)
+
+    with pytest.raises(llm_parse.LLMParseError) as excinfo:
+        llm_parse.parse("市盈率低于30", model_overrides={"api_key": "sk-user-dead"})
+
+    assert "模型配置不可用" in str(excinfo.value)
+
+
+def test_run_endpoint_forwards_the_user_own_key(monkeypatch):
+    """端点把当前用户的自带模型接入传给服务；服务再落到解析层。"""
+    from conftest import authed_fusion_client
+    from api.fusion import stock_picker as picker_module
+
+    captured = {}
+
+    class _SpyService:
+        async def run(self, **kwargs):
+            captured.update(kwargs)
+            return {"strategy_id": "nlp", "status": "success", "count": 0, "items": []}
+
+    monkeypatch.setattr(
+        picker_module,
+        "_user_model_overrides",
+        lambda user: {"api_key": "sk-user-endpoint", "llm_provider": "openai"},
+    )
+    client = authed_fusion_client(
+        overrides={picker_module.get_picker_service: lambda: _SpyService()}
+    )
+
+    response = client.post("/v1/fusion/picker/run", json={"text": "市盈率低于30"})
+
+    assert response.status_code == 200
+    assert captured["model_overrides"] == {
+        "api_key": "sk-user-endpoint",
+        "llm_provider": "openai",
+    }

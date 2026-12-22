@@ -179,10 +179,17 @@ class StockPickerService:
             entries.append(entry)
         return entries
 
-    def adhoc_strategy(self, text: str, top_n: Optional[int] = None) -> NaturalLanguageStrategy:
+    def adhoc_strategy(
+        self,
+        text: str,
+        top_n: Optional[int] = None,
+        model_overrides: Optional[Mapping[str, Any]] = None,
+    ) -> NaturalLanguageStrategy:
         # 自然语言入口只走模型解析；模型不可用或返回不合格时 llm_parse 抛带原因的
         # StrategyError，整单报错。nlp 的正则解析器保留给内部其它用途，不在这里兜底。
-        parsed = llm_parse.parse(text)
+        # ``model_overrides`` 是调用方取来的用户自带模型接入（含解密后的 Key）：有则优先，
+        # 无可用用户 Key 时解析层回落到系统兜底 Key。
+        parsed = llm_parse.parse(text, model_overrides=model_overrides)
         filters = nl_filters(parsed)
         spec = StrategySpec(
             strategy_id=NL_STRATEGY_ID,
@@ -205,8 +212,11 @@ class StockPickerService:
         top_n: Optional[int] = None,
         params: Optional[Mapping[str, Any]] = None,
         persist: bool = True,
+        model_overrides: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
-        strategy, parsed = await self._resolve_strategy(strategy_id, text, top_n)
+        strategy, parsed = await self._resolve_strategy(
+            strategy_id, text, top_n, model_overrides
+        )
         run_id = _safe_attr(repository.start_run, strategy.strategy_id, engine=self._engine)
         try:
             results = await strategy.run(top_n=top_n, params=params)
@@ -309,11 +319,17 @@ class StockPickerService:
         return repository.latest_run(strategy_id=key, engine=self._engine)
 
     async def _resolve_strategy(
-        self, strategy_id: Optional[str], text: Optional[str], top_n: Optional[int]
+        self,
+        strategy_id: Optional[str],
+        text: Optional[str],
+        top_n: Optional[int],
+        model_overrides: Optional[Mapping[str, Any]] = None,
     ) -> Tuple[SelectionStrategy, Optional[nlp.ParsedQuery]]:
         if text and str(text).strip():
             # 模型解析是同步网络调用：放进线程，不堵事件循环。
-            adhoc = await asyncio.to_thread(self.adhoc_strategy, str(text), top_n)
+            adhoc = await asyncio.to_thread(
+                self.adhoc_strategy, str(text), top_n, model_overrides
+            )
             return adhoc, adhoc.parsed
         key = canonical_id(strategy_id or "main_force")
         available = self.strategies()

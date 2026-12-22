@@ -8,13 +8,18 @@
 
 模型与凭据取自 ``fusion.config.registry.model_access()``：与全站同一份取值口径
 （库 > .env > 默认值），这里不另读环境变量或配置表。
+
+用户自带 Key 由调用方从 ``user_llm_configs`` 取来、经 ``model_overrides`` 传入，优先级最高
+（与 ``api.main._build_runtime_config`` 同一口径）；用户 Key 未配 / 密文解不开，或调用时
+鉴权失败（401），都改用系统兜底 Key。回落只发生在这些「用户 Key 不可用」的分支上，不是把
+失败伪装成成功。
 """
 
 from __future__ import annotations
 
 import json
 import math
-from typing import Any, Dict, List, NoReturn
+from typing import Any, Dict, List, Mapping, NoReturn, Optional
 
 from fusion.config import registry
 from tradingagents.llm_clients import create_llm_client
@@ -105,12 +110,60 @@ def _error_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
-def _model_settings() -> Dict[str, Any]:
-    """系统模型接入的唯一取值口径（provider / base_url / 快模型 / Key）。"""
+#: 用户层可覆盖的模型接入项；``api.main._user_config_overrides`` 产出 ``backend_url``，
+#: 这里归一成 ``base_url``（与 ``registry.model_access`` 的键名一致），消费侧只认一种写法。
+_USER_LAYER_FIELDS = (
+    "llm_provider",
+    "base_url",
+    "backend_url",
+    "quick_think_llm",
+    "deep_think_llm",
+)
+
+
+def _user_layer(model_overrides: Optional[Mapping[str, Any]]) -> Dict[str, str]:
+    """调用方传入的用户自带接入项：只保留非空值，``backend_url`` 归一成 ``base_url``。"""
+    layer: Dict[str, str] = {}
+    if not model_overrides:
+        return layer
+    for field in (*_USER_LAYER_FIELDS, "api_key"):
+        value = str(model_overrides.get(field) or "").strip()
+        if value:
+            layer["base_url" if field == "backend_url" else field] = value
+    return layer
+
+
+def _system_settings() -> Dict[str, Any]:
+    """系统兜底模型接入：系统 Key 缺失 / 解不开一律按「配置不可用」判失败。"""
     try:
-        values = registry.model_access()
+        return dict(registry.model_access())
     except Exception as exc:  # noqa: BLE001 - 配置不可读也是解析失败的一种原因
         _fail(f"模型配置不可用（{_error_text(exc)}）")
+
+
+def _model_settings(model_overrides: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """模型接入取值口径：用户自带 Key 最高优先，无可用用户 Key 时才用系统兜底 Key。
+
+    用户给了 Key 就完全不碰库里密文（坏密文不牵连这类用户）：非密的 provider / 端点 /
+    模型名以用户层优先、未给的沿用系统层；用户没给可用 Key（未配置 / 密文解不开）就整层
+    走系统兜底 Key，缺 Key / 解不开在这里判失败。
+    """
+    layer = _user_layer(model_overrides)
+    if "api_key" in layer:
+        try:
+            values = dict(registry.model_config_values())
+        except Exception as exc:  # noqa: BLE001
+            _fail(f"模型配置不可用（{_error_text(exc)}）")
+        for field in ("llm_provider", "base_url", "quick_think_llm", "deep_think_llm"):
+            if field in layer:
+                values[field] = layer[field]
+        if "base_url" in layer:
+            # 用户自带端点后，库里那份地址是否合法与本次无关
+            values["base_url_problem"] = None
+        values["api_key"] = layer["api_key"]
+        values["api_key_source"] = "user_key"
+    else:
+        values = _system_settings()
     problem = str(values.get("base_url_problem") or "").strip()
     if problem:
         _fail(f"模型配置不可用（{problem}）")
@@ -200,35 +253,61 @@ def _conditions_from_payload(raw: Any) -> List[nlp.Condition]:
     return [_condition_from_item(item) for item in payload]
 
 
-def _invoke_model(question: str) -> List[nlp.Condition]:
-    values = _model_settings()
+def _is_auth_failure(exc: BaseException) -> bool:
+    """是不是鉴权失败（401/403）：用户 Key 这类失败要回落系统兜底 Key 再试一次。"""
+    if getattr(exc, "status_code", None) in (401, 403):
+        return True
+    name = type(exc).__name__
+    return "AuthenticationError" in name or "PermissionDeniedError" in name
+
+
+def _call_model(values: Mapping[str, Any], prompt: str) -> Any:
+    """按给定接入项发一次请求；本身不重试（回落重试语义由 :func:`_invoke_model` 管）。"""
+    from langchain_core.messages import HumanMessage
+
+    client = create_llm_client(
+        provider=values["llm_provider"],
+        model=values["quick_think_llm"],
+        base_url=values["base_url"] or None,
+        api_key=values["api_key"],
+        timeout=MODEL_TIMEOUT_SEC,
+        max_retries=0,
+    )
+    return client.get_llm().invoke([HumanMessage(content=prompt)])
+
+
+def _invoke_model(
+    question: str, model_overrides: Optional[Mapping[str, Any]] = None
+) -> List[nlp.Condition]:
+    values = _model_settings(model_overrides)
     prompt = PROMPT.format(
         fields="、".join(sorted(_allowed_fields())),
         question=question,
     )
     try:
-        from langchain_core.messages import HumanMessage
-
-        client = create_llm_client(
-            provider=values["llm_provider"],
-            model=values["quick_think_llm"],
-            base_url=values["base_url"] or None,
-            api_key=values["api_key"],
-            timeout=MODEL_TIMEOUT_SEC,
-            max_retries=0,
-        )
-        response = client.get_llm().invoke([HumanMessage(content=prompt)])
+        response = _call_model(values, prompt)
     except Exception as exc:  # noqa: BLE001 - 连接 / 超时 / 鉴权都算模型不可用
-        _fail(f"模型调用失败（{_error_text(exc)}）")
+        # 用户自带 Key 鉴权失败（401/403）时改用系统兜底 Key 再试一次；其余失败原样整单报错。
+        if values.get("api_key_source") != "user_key" or not _is_auth_failure(exc):
+            _fail(f"模型调用失败（{_error_text(exc)}）")
+        try:
+            response = _call_model(_system_settings(), prompt)
+        except Exception as retry_exc:  # noqa: BLE001
+            _fail(f"模型调用失败（{_error_text(retry_exc)}）")
     content = getattr(response, "content", response)
     return _conditions_from_payload(content)
 
 
-def parse(text: str) -> nlp.ParsedQuery:
+def parse(
+    text: str, *, model_overrides: Optional[Mapping[str, Any]] = None
+) -> nlp.ParsedQuery:
     """把用户原句解析成结构化条件；模型失败直接抛 :class:`LLMParseError`。
 
     行业、排除词与市场范围先按 ``nlp`` 的规则从句子里摘出（模型只负责数值条件），
     其余子句原样交给模型；模型失败时不会回落到正则解析。
+
+    ``model_overrides`` 是调用方取来的用户自带模型接入（含解密后的 Key）：有可用用户 Key
+    时以它为准，否则用系统兜底 Key；用户 Key 调用被拒（401）时自动改用系统兜底 Key 重试。
     """
     raw_text = str(text or "").strip()
     if not raw_text:
@@ -236,7 +315,7 @@ def parse(text: str) -> nlp.ParsedQuery:
     industries, excludes, clauses = nlp.extract_scope(raw_text)
     conditions: List[nlp.Condition] = []
     if clauses:
-        conditions = _invoke_model("，".join(clauses))
+        conditions = _invoke_model("，".join(clauses), model_overrides)
     if not conditions and not industries:
         _fail(f"无法从条件串解析出可用条件：{raw_text}")
     return nlp.ParsedQuery(
